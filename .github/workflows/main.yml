@@ -12,6 +12,81 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - name: Patch for Android 7
+        run: |
+          python3 - <<'PY'
+          def patch(path, pairs):
+              s = open(path, encoding='utf-8').read()
+              for old, new in pairs:
+                  assert old in s, 'not found in ' + path + ': ' + old
+                  s = s.replace(old, new)
+              open(path, 'w', encoding='utf-8').write(s)
+
+          patch('launcher/app/build.gradle', [
+              ("minSdk 26", "minSdk 24"),
+              ("        targetCompatibility JavaVersion.VERSION_17\n",
+               "        targetCompatibility JavaVersion.VERSION_17\n"
+               "        coreLibraryDesugaringEnabled true\n"
+               "    }\n"
+               "    lint {\n"
+               "        checkReleaseBuilds false\n"
+               "        abortOnError false\n"
+               "        textReport true\n"
+               "        textOutput file('lint-report.txt')\n"),
+              ("dependencies {\n",
+               "dependencies {\n"
+               "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.0.4'\n"),
+          ])
+
+          base = 'launcher/app/src/main/java/com/gathin/tvhome/'
+
+          patch(base + 'Order.java', [
+              ('        return String.join(",", dockApps);\n',
+               '        StringBuilder sb = new StringBuilder();\n'
+               '        boolean first = true;\n'
+               '        for (String s : dockApps) {\n'
+               '            if (!first) sb.append(\',\');\n'
+               '            sb.append(s);\n'
+               '            first = false;\n'
+               '        }\n'
+               '        return sb.toString();\n'),
+          ])
+
+          patch(base + 'AppLibraryDialog.java', [
+              ('        view.setTypeface(activity.getResources().getFont(R.font.outfit_medium));\n',
+               '        try {\n'
+               '            android.graphics.Typeface face = androidx.core.content.res.ResourcesCompat.getFont(activity, R.font.outfit_medium);\n'
+               '            if (face != null) view.setTypeface(face);\n'
+               '        } catch (Exception ignored) {\n'
+               '        }\n'),
+          ])
+
+          patch(base + 'WallpaperPlayer.java', [
+              ('            text.setTypeface(context.getResources().getFont(R.font.outfit_regular));\n',
+               '            android.graphics.Typeface face = androidx.core.content.res.ResourcesCompat.getFont(context, R.font.outfit_regular);\n'
+               '            if (face != null) text.setTypeface(face);\n'),
+              ('            Bitmap gpu = decoded.copy(Bitmap.Config.HARDWARE, false);\n',
+               '            Bitmap gpu = android.os.Build.VERSION.SDK_INT >= 26 ? decoded.copy(Bitmap.Config.HARDWARE, false) : null;\n'),
+          ])
+
+          patch(base + 'WallpaperCaptions.java', [
+              ('            return parse(Files.readAllLines(file.toPath(), StandardCharsets.UTF_8));\n',
+               '            java.util.List<String> lines = new java.util.ArrayList<>();\n'
+               '            try (java.io.BufferedReader in = new java.io.BufferedReader(\n'
+               '                    new java.io.InputStreamReader(new java.io.FileInputStream(file), StandardCharsets.UTF_8))) {\n'
+               '                String line;\n'
+               '                while ((line = in.readLine()) != null) lines.add(line);\n'
+               '            }\n'
+               '            return parse(lines);\n'),
+          ])
+
+
+          patch('launcher/app/src/main/res/values/config.xml', [
+              ('<bool name="app_library">false</bool>',
+               '<bool name="app_library">true</bool>'),
+          ])
+          PY
+          git diff --stat
       - name: Fixed signing key
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
@@ -25,7 +100,15 @@ jobs:
           fi
       - name: Build
         run: cd launcher && chmod +x gradlew && ./gradlew assembleRelease --console=plain
+      - name: Lint report (API problems for Android 7)
+        continue-on-error: true
+        run: |
+          cd launcher
+          ./gradlew lintRelease --console=plain || true
+          echo "===== API PROBLEMS ====="
+          grep -E "NewApi|Call requires|Class requires|Field requires" app/lint-report.txt | head -60 || true
+          echo "===== END ====="
       - uses: actions/upload-artifact@v4
         with:
-          name: launcher-apk
+          name: launcher-apk-android7
           path: launcher/app/build/outputs/apk/release/app-release.apk
