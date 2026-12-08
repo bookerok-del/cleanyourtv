@@ -71,6 +71,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.annotation.NonNull;
+import androidx.annotation.RequiresApi;
 import androidx.dynamicanimation.animation.DynamicAnimation;
 import androidx.dynamicanimation.animation.FloatPropertyCompat;
 import androidx.dynamicanimation.animation.SpringAnimation;
@@ -112,8 +113,6 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
      */
     private static final long TIME_VALID_AFTER_MS = 1_735_689_600_000L;
     private String liveTvPkg;
-    /** Launcher settings' change count this Home was built with (see onResume). */
-    private long settingsRevision;
     /** Idle time on Home before ClockActivity; 0 is off (config.xml, home_idle_clock_minutes). */
     private long idleClockMs;
     private final Runnable showIdleClock = () -> startActivity(new Intent(this, ClockActivity.class));
@@ -370,8 +369,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         dockRow = cfg.dockRow;
         focusOvershoot = cfg.focusOvershoot;
         festival = cfg.festival;
-        festive = festival.active(LocalDate.now());
+        festive = festivalActiveToday();
         liveTvPkg = cfg.liveTvPackage;
+        // Some tuner screens are neither a leanback entry nor reachable by an action alone (CVTE's
+        // TvSettingActivity shares MAIN with two other activities in its package): name the activity then.
+        liveTvComponent = ActivitySpec.component(liveTvPkg);
+        if (liveTvComponent != null) liveTvPkg = liveTvComponent.getPackageName();
         idleClockMs = cfg.homeIdleClockMinutes * MINUTE_MS;
         bootToLiveTv = cfg.bootToLiveTv;
         liveTvAction = cfg.liveTvAction;
@@ -811,7 +814,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     protected void onResume() {
         super.onResume();
         // A festival that started or ended while Home was in the background: rebuild with or without it.
-        if (festive != festival.active(LocalDate.now())) {
+        if (festive != festivalActiveToday()) {
             recreate();
             return;
         }
@@ -858,12 +861,21 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         handler.postDelayed(minuteTick, MINUTE_MS);
         if (festive && diya != null) {
             diya.start();
-            LocalDate today = LocalDate.now();
-            if (!reducedMotion && !today.equals(lastPetalShower)) {
-                lastPetalShower = today;
-                handler.postDelayed(this::playPetalShower, 450);
-            }
+            if (!reducedMotion && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) schedulePetalShower();
         }
+    }
+
+    /** Whether the theme's festival shows today; always false before API 26 (java.time), where none is ever set. */
+    private boolean festivalActiveToday() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && festival.active(LocalDate.now());
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private void schedulePetalShower() {
+        LocalDate today = LocalDate.now();
+        if (today.equals(lastPetalShower)) return;
+        lastPetalShower = today;
+        handler.postDelayed(this::playPetalShower, 450);
     }
 
     /** Launcher settings' change count (Config.SETTINGS_REVISION_KEY); onResume rebuilds Home when it moved. */
@@ -954,11 +966,13 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
 
     /** True when PackageManager reports apps changed since the last rebuild (one binder call). */
     private boolean packagesChangedSinceRebuild() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true;   // getChangedPackages is 8.0+: always rebuild
         ChangedPackages changed = getPackageManager().getChangedPackages(packageSequence);
         return changed != null && !changed.getPackageNames().isEmpty();
     }
 
     private int currentPackageSequence(int since) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return since;
         ChangedPackages changed = getPackageManager().getChangedPackages(since);
         return changed != null ? changed.getSequenceNumber() : since;
     }
@@ -2295,7 +2309,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
      * nothing animates, so the panel costs the GPU nothing between ticks.
      */
     private void updateRace() {
-        if (raceCalendar.isEmpty()) return;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || raceCalendar.isEmpty()) return;   // java.time
         RaceWeekend.State s = RaceWeekend.at(raceCalendar, java.time.Instant.now());
         if (s == null) {
             racePanel.setVisibility(View.GONE);
@@ -2570,9 +2584,13 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         return true;
     }
 
-    /** The Live TV app's launch intent: its leanback entry point, or the configured action if it has none. */
+    /** The Live TV app's launch intent: its named activity, its leanback entry point, or the configured action if it has none. */
     private Intent liveTvIntent() {
         if (liveTvPkg.isEmpty()) return null;
+        if (liveTvComponent != null) {
+            Intent byComponent = new Intent(Intent.ACTION_MAIN).setComponent(liveTvComponent);
+            return getPackageManager().resolveActivity(byComponent, 0) != null ? byComponent : null;
+        }
         Intent i = getPackageManager().getLeanbackLaunchIntentForPackage(liveTvPkg);
         if (i != null || liveTvAction.isEmpty()) return i;
         Intent byAction = new Intent(liveTvAction).setPackage(liveTvPkg);
